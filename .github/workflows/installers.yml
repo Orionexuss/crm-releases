@@ -46,7 +46,11 @@ jobs:
           published=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq "[.[] | select(.tag_name == \"$tag\" and .draft == false)] | length")
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          if [ "$published" = "0" ]; then echo "build=yes" >> "$GITHUB_OUTPUT"; echo "Building $tag"; else echo "build=no" >> "$GITHUB_OUTPUT"; echo "$tag is already published"; fi
+          drafts=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq "[.[] | select(.tag_name == \"$tag\" and .draft == true)] | length")
+          # A failed attempt leaves a draft: the schedule does not retry it every 30 minutes; start it by hand instead
+          if [ "$published" != "0" ]; then echo "build=no" >> "$GITHUB_OUTPUT"; echo "$tag is already published"
+          elif [ "$drafts" != "0" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then echo "build=no" >> "$GITHUB_OUTPUT"; echo "$tag failed before: run this workflow by hand to try again"
+          else echo "build=yes" >> "$GITHUB_OUTPUT"; echo "Building $tag"; fi
 
   tests:
     needs: check
