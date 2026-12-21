@@ -37,7 +37,8 @@ jobs:
           SOURCE_TOKEN: ${{ secrets.CRM_SOURCE_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$SOURCE_TOKEN" ]; then echo "The secret CRM_SOURCE_TOKEN is missing."; exit 1; fi
+          # Until the secret is added, every run just stops here, quietly (no failure emails)
+          if [ -z "$SOURCE_TOKEN" ]; then echo "The secret CRM_SOURCE_TOKEN is not set yet."; echo "build=no" >> "$GITHUB_OUTPUT"; exit 0; fi
           sha=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE/commits/main" --jq .sha)
           version=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE/contents/package.json?ref=$sha" --jq .content | base64 -d | jq -r .version)
           echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Unexpected version"; exit 1; }
