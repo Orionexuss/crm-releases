@@ -1,0 +1,146 @@
+# Builds the Linux and Windows installers of the CRM here, in this public repository, where GitHub's standard
+# runners cost nothing. The CRM's code stays private: it is downloaded with a read-only token (secret
+# CRM_SOURCE_TOKEN) and never printed or uploaded; only the installers are published, as before.
+#
+# Every 30 minutes it reads the version in package.json on custom-crm's main branch. A version with no published
+# release here is built and published, so a version bump on main is all a new release needs. It can also be
+# started by hand from the Actions tab.
+name: Installers
+run-name: CRM installers
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers
+  cancel-in-progress: false
+
+env:
+  SOURCE: Orionexuss/custom-crm
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      sha: ${{ steps.v.outputs.sha }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.CRM_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SOURCE_TOKEN" ]; then echo "The secret CRM_SOURCE_TOKEN is missing."; exit 1; fi
+          sha=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE/commits/main" --jq .sha)
+          version=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE/contents/package.json?ref=$sha" --jq .content | base64 -d | jq -r .version)
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Unexpected version"; exit 1; }
+          tag="v$version"
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq "[.[] | select(.tag_name == \"$tag\" and .draft == false)] | length")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$published" = "0" ]; then echo "build=yes" >> "$GITHUB_OUTPUT"; echo "Building $tag"; else echo "build=no" >> "$GITHUB_OUTPUT"; echo "$tag is already published"; fi
+
+  tests:
+    needs: check
+    if: needs.check.outputs.build == 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '26'
+      # The logs here are public: test output (which can show code) is never printed, only whether it passed
+      - name: Unit tests
+        working-directory: src
+        run: |
+          npm install -g npm@12.2.2 > /dev/null 2>&1
+          npm ci > ../install.log 2>&1 || { echo "Installing the packages failed. Run npm ci on your computer to see why."; exit 1; }
+          npm test > ../test.log 2>&1 || { echo "The unit tests failed. Run npm test on your computer to see which."; exit 1; }
+          echo "Unit tests passed"
+
+  installers:
+    needs: [check, tests]
+    if: needs.check.outputs.build == 'yes'
+    permissions:
+      contents: write # to upload to the draft release of this repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '26'
+      - name: Build
+        shell: bash
+        working-directory: src
+        run: |
+          npm install -g npm@12.2.2 > /dev/null 2>&1
+          npm ci > ../install.log 2>&1 || { echo "Installing the packages failed."; exit 1; }
+          npm run dist > ../build.log 2>&1 || { echo "The build failed. Run npm run dist on your computer to see why."; exit 1; }
+          ls release
+      - name: Upload to the draft release
+        shell: bash
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$TAG" --draft --title "CRM $TAG" --notes "CRM $TAG. Installed CRMs update themselves (Linux and Windows); on Mac, download the .dmg." --repo "$GITHUB_REPOSITORY" ||
+            sleep 10 # the other machine made it at the same moment
+          gh release upload "$TAG" release/*.AppImage release/*.exe release/*.blockmap release/latest*.yml --clobber --repo "$GITHUB_REPOSITORY"
+
+  publish:
+    needs: [check, installers]
+    if: needs.check.outputs.build == 'yes'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Only the release check from the CRM's scripts (the same check as npm run publish-release)
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: scripts/release-preflight.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '26'
+      - name: Check and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir rel
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir rel
+          node -e "import('./src/scripts/release-preflight.mjs').then(m => m.verifyStableAssets('rel', process.env.TAG)).then(() => console.log('Linux and Windows installers check out'))"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "Published $TAG"
