@@ -1,0 +1,75 @@
+# Publishes the CRM's phone app (Orionexuss/crm-phone, GitHub Pages) by itself whenever custom-crm's main changes,
+# so nobody has to turn on a computer for it. Free here (public repository). The CRM's code is downloaded with the
+# read-only CRM_SOURCE_TOKEN and never printed; only the built app goes to crm-phone, with the write-only deploy key
+# PHONE_DEPLOY_KEY (set once by custom-crm's scripts/one-time-setup.sh). Logs show no build output.
+name: Phone app
+run-name: CRM phone app
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phone
+  cancel-in-progress: false
+
+env:
+  SOURCE: Orionexuss/custom-crm
+  TARGET: Orionexuss/crm-phone
+
+jobs:
+  phone:
+    runs-on: ubuntu-latest
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.CRM_SOURCE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.PHONE_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SOURCE_TOKEN" ] || [ -z "$DEPLOY_KEY" ]; then echo "Not set up yet."; echo "build=no" >> "$GITHUB_OUTPUT"; exit 0; fi
+          sha=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE/commits/main" --jq .sha)
+          published=$(curl -fsSL "https://raw.githubusercontent.com/$TARGET/main/source.txt" 2>/dev/null || true)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$published" = "$sha" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then echo "build=no" >> "$GITHUB_OUTPUT"; echo "Already published"; else echo "build=yes" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.v.outputs.build == 'yes'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ steps.v.outputs.sha }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+      - if: steps.v.outputs.build == 'yes'
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '26'
+      - if: steps.v.outputs.build == 'yes'
+        name: Build the phone app
+        working-directory: src
+        run: |
+          npm ci --ignore-scripts > ../install.log 2>&1 || { echo "Installing the packages failed."; exit 1; }
+          npm run mobile:build > ../build.log 2>&1 || { echo "The phone app did not build."; exit 1; }
+          test -f out/mobile/index.html
+          echo "Phone app built"
+      - if: steps.v.outputs.build == 'yes'
+        name: Publish it to crm-phone
+        env:
+          DEPLOY_KEY: ${{ secrets.PHONE_DEPLOY_KEY }}
+          SHA: ${{ steps.v.outputs.sha }}
+        run: |
+          set -euo pipefail
+          umask 077; mkdir -p ~/.ssh; printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/phone; ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          dir=$(mktemp -d); cp -R src/out/mobile/. "$dir"; cd "$dir"
+          touch .nojekyll; printf '%s\n' "$SHA" > source.txt
+          printf '# CRM · phone app\n\nThe installable phone app of the CRM (built files only). It holds no data: each phone is linked from the computer with a QR.\n' > README.md
+          git init -q -b main; git add -A
+          git -c user.name=CRM -c user.email=crm@users.noreply.github.com commit -q -m "Phone app $(date -u +%FT%TZ)"
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/phone -o IdentitiesOnly=yes" git push -q --force "git@github.com:$TARGET.git" main
+          rm -f ~/.ssh/phone
+          echo "Published"
